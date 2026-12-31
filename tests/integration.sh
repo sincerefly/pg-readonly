@@ -7,7 +7,7 @@ container="pgro-test-${RANDOM}-$$"
 trap 'docker rm -f "$container" >/dev/null 2>&1 || true; rm -rf "$tmp"' EXIT
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 -keyout "$tmp/server.key" -out "$tmp/server.crt" -subj /CN=localhost -addext subjectAltName=DNS:localhost >/dev/null 2>&1
 docker run -d --name "$container" -e POSTGRES_PASSWORD=fixture-password -p 127.0.0.1::5432 "postgres:$version" >/dev/null
-for i in {1..60}; do if docker exec "$container" pg_isready -U postgres >/dev/null 2>&1; then break; fi; sleep 1; done
+for i in {1..60}; do if docker exec "$container" pg_isready -h 127.0.0.1 -U postgres >/dev/null 2>&1; then break; fi; sleep 1; done
 docker cp "$tmp/server.crt" "$container:/tmp/pgro.crt"
 docker cp "$tmp/server.key" "$container:/tmp/pgro.key"
 docker exec -u root "$container" sh -c 'chown postgres:postgres /tmp/pgro.crt /tmp/pgro.key; chmod 600 /tmp/pgro.key'

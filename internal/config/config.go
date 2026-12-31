@@ -25,7 +25,8 @@ var Fixed = map[string]string{
 func invalid() error {
 	return failure.New(2, "INVALID_CONFIG", "Provide an explicit PostgreSQL URL with host, database, username, password and verify-full TLS.")
 }
-func Parse(raw string) (*pgconn.Config, error) {
+func Parse(raw string) (*pgconn.Config, error) { return ParseVersion(raw, "dev") }
+func ParseVersion(raw, version string) (*pgconn.Config, error) {
 	u, err := url.Parse(raw)
 	if err != nil || (u.Scheme != "postgres" && u.Scheme != "postgresql") || u.User == nil || u.Fragment != "" || u.Opaque != "" {
 		return nil, invalid()
@@ -86,7 +87,13 @@ func Parse(raw string) (*pgconn.Config, error) {
 		}
 	}()
 	cfg, err := pgconn.ParseConfig(clean.String())
-	if err != nil || cfg.Host != host || cfg.Port != uint16(p) || cfg.User != user || cfg.Database != db || cfg.Password != pw || len(cfg.Fallbacks) != 0 || cfg.TLSConfig == nil || cfg.TLSConfig.InsecureSkipVerify || cfg.TLSConfig.ServerName != host {
+	if err != nil {
+		if ca != "system" {
+			return nil, failure.New(2, "TLS_CONFIG_FAILED", "Could not load the explicit TLS trust configuration.")
+		}
+		return nil, invalid()
+	}
+	if cfg.Host != host || cfg.Port != uint16(p) || cfg.User != user || cfg.Database != db || cfg.Password != pw || len(cfg.Fallbacks) != 0 || cfg.TLSConfig == nil || cfg.TLSConfig.InsecureSkipVerify || cfg.TLSConfig.ServerName != host {
 		return nil, invalid()
 	}
 	cfg.ConnectTimeout = 5 * time.Second
@@ -95,6 +102,7 @@ func Parse(raw string) (*pgconn.Config, error) {
 	for k, v := range Fixed {
 		cfg.RuntimeParams[k] = v
 	}
+	cfg.RuntimeParams["application_name"] = "pg-readonly/" + version
 	// Avoid startup settings which could weaken role/database timeout defaults.
 	return cfg, nil
 }

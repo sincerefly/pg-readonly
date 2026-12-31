@@ -42,3 +42,18 @@ assert limited.stdout == b"", "row limit wrote partial stdout"
 assert json.loads(limited.stderr)["error"]["code"] == "ROW_LIMIT_EXCEEDED"
 
 print("CLI integration passed: exact JSON, database error, and row-limit failure")
+
+truncated = query("SELECT 1 UNION ALL SELECT 2", "--max-rows", "1", "--truncate")
+assert truncated.returncode == 0 and truncated.stderr == b""
+assert json.loads(truncated.stdout)["truncated"] is True
+assert len(json.loads(truncated.stdout)["rows"]) == 1
+bad = query("SELECT nonexistent FROM public.pgro_test")
+assert bad.returncode == 1 and bad.stdout == b""
+err = json.loads(bad.stderr)["error"]
+assert err["sqlstate"] == "42703" and err["position"] > 0 and err["name"] == "nonexistent"
+app = query("SELECT application_name FROM pg_catalog.pg_stat_activity")
+assert app.returncode == 3 and app.stdout == b""
+print("CLI diagnostic and truncation tests passed")
+
+late = query("SELECT 10 / id FROM (VALUES (1),(0)) AS t(id)", "--max-rows", "1", "--truncate")
+assert late.returncode == 1 and late.stdout == b""

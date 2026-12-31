@@ -3,6 +3,7 @@ package result
 import (
 	"encoding/json"
 	"github.com/jackc/pgx/v5/pgconn"
+	"strings"
 	"testing"
 )
 
@@ -38,5 +39,22 @@ func TestLimits(t *testing.T) {
 	}
 	if e = smaller.Row([][]byte{[]byte("9223372036854775807"), nil}); e == nil {
 		t.Fatal("byte limit not enforced")
+	}
+}
+
+func TestHTMLAndTruncate(t *testing.T) {
+	b, e := NewOptions([]pgconn.FieldDescription{{Name: "x", DataTypeOID: 25}}, 1, 1000, true)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if e = b.Row([][]byte{[]byte("<a>&")}); e != nil {
+		t.Fatal(e)
+	}
+	if e = b.Row([][]byte{[]byte("discard")}); e != nil {
+		t.Fatal(e)
+	}
+	out := string(b.Finish())
+	if !strings.Contains(out, "<a>&") || !strings.Contains(out, `"truncated":true`) || strings.Contains(out, "discard") {
+		t.Fatal(out)
 	}
 }

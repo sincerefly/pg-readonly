@@ -4,7 +4,7 @@ A lightweight PostgreSQL CLI that enforces read-only transactions and AST-based 
 
 ## Status
 
-Initial implementation. Validate against a temporary database before production use. The support targets are PostgreSQL 17 and 18, Linux amd64 and macOS arm64. The release workflow tests these targets.
+Initial implementation. Validate against a temporary database before production use. PostgreSQL 17 and 18, Linux amd64 and macOS arm64 are tested in CI.
 
 ## Install
 
@@ -30,15 +30,17 @@ printf 'SELECT count(*) FROM public.orders;' | pg-readonly query --timeout 10s -
 
 Text values use PostgreSQL's text representation, with JSON null for SQL NULL. The stable row positions preserve duplicate names. Empty results have an empty rows array. Only stdout contains results; check the exit code even when bytes were written.
 
+Use `pg-readonly --help` for syntax, or `pg-readonly capabilities` for machine-readable discovery without connecting. Direct PostgreSQL connections are supported. PgBouncer and other poolers/proxies that filter startup parameters or multiplex transactions are not validated or supported. The client sets `application_name=pg-readonly/<version>`.
+
 ### SQL and limits
 
 - One SELECT statement, with schema-qualified tables, ordinary joins, subqueries, nonrecursive read-only CTEs, aggregation, ordering and pagination.
-- Supported functions include count, sum, avg, min, max, lower, upper, length, trim, abs, round, now, date_trunc, extract and timezone. Explicit qualification may only be pg_catalog. Unknown SQL constructs are rejected. See internal/policy and its test corpus for the precise subset.
+- Supported expressions include common aggregates, date and string functions, window functions, regular expressions, arrays, VALUES, row comparisons and LIKE ESCAPE. Explicit function qualification may only be pg_catalog. Run `pg-readonly capabilities` for the current function and operator allowlists, blocked system relations and resource limits. Unknown explicit functions and syntax are rejected.
 - No DML, DDL, COPY, row locks, SELECT INTO, recursive CTEs, table functions, EXPLAIN or transaction/session commands.
 - Only UTF8 server databases are supported. Fixed session settings include UTF8, standard_conforming_strings=on, search_path=pg_catalog, UTC, ISO/YMD, ISO-8601 intervals, hexadecimal bytea and extra_float_digits=3. UTC/date settings affect query semantics. Specify a business time zone explicitly.
 - 64 KiB SQL, 30 seconds total request budget, 5 seconds connection, 2 seconds lock wait, 1,000 rows, 128 columns, 8 MiB encoded JSON. Lower request limits with flags. A 16 MiB wire message body limit is additional protection, not a total RSS bound. Parsing and cleanup have separate practical cancellation limitations.
-- No automatic LIMIT, partial success, or automatic retry. Queries may still scan or sort large tables.
-- stderr contains one JSON error object on normal error paths. Exit codes 1 (database/network/I/O), 2 (usage/config/syntax), 3 (policy or unconfirmed conditions), 4 (resource/time limit), 130 (interrupt).
+- The default is all-or-nothing. With explicit `--truncate`, only the first max-rows rows are retained, and a result exceeding that count includes `"truncated": true`. Remaining rows are drained under the same deadline and wire-message limits. A later database error, deadline, or output-byte overflow still fails with no stdout. Truncation does not reduce database processing. No automatic SQL rewriting or retry. Queries may still scan or sort large tables.
+- stderr contains one JSON error object on normal error paths. Errors may provide a 1-based character position in the submitted SQL, an identifier from that SQL, an AST node type and SQLSTATE. Server-provided message/detail/hint text is never exposed. Connection errors distinguish DNS, TCP, TLS verification/configuration, authentication and connection timeouts where the driver provides sufficient evidence. Exit codes 1 (database/network/I/O), 2 (usage/config/syntax), 3 (policy or unconfirmed conditions), 4 (resource/time limit), 130 (interrupt).
 
 ## Security
 
@@ -57,4 +59,4 @@ bash tests/integration.sh 18
 
 Integration tests require Docker, OpenSSL and Go. They create a disposable TLS-enabled PostgreSQL container and never use a production DSN.
 
-Release workflow runs on explicit version tags or manual dispatch on main. It tests before publication, builds native CGO archives, includes licenses and publishes SHA256SUMS. Existing releases are not overwritten. Ordinary pushes only run CI.
+Release workflow runs on explicit version tags or manual dispatch on main. It tests before publication, builds native CGO archives, includes licenses, publishes SHA256SUMS and generates GitHub build provenance attestations for the archives. Existing releases are not overwritten. Ordinary pushes only run CI.

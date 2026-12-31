@@ -14,7 +14,7 @@ status=$?
 set -e
 [[ "$status" == 1 || "$status" == 4 ]]
 [[ ! -s "$tmp/out" ]]
-grep -Eq 'CONNECTION_FAILED|TIMEOUT' "$tmp/err"
+grep -Eq 'CONNECTION_FAILED|TCP_CONNECT_FAILED|CONNECT_TIMEOUT|TIMEOUT' "$tmp/err"
 if grep -E '\.pgpass|\.pg_service\.conf|/\.postgresql/' "$tmp/trace"; then
   echo 'Unexpected access to implicit PostgreSQL configuration' >&2
   exit 1

@@ -1,7 +1,9 @@
 package policy
 
 import (
+	"errors"
 	pg "github.com/pganalyze/pg_query_go/v6"
+	"github.com/pganalyze/pg_query_go/v6/parser"
 	"github.com/sincerefly/pg-readonly/internal/failure"
 	"google.golang.org/protobuf/reflect/protoreflect"
 	"strings"
@@ -11,6 +13,18 @@ import (
 const MaxInput = 64 * 1024
 const maxNodes = 20000
 const maxDepth = 128
+const Functions = "count sum avg min max lower upper length trim btrim ltrim rtrim abs round now date_trunc extract timezone to_char date_part substring replace concat floor ceil ceiling string_agg jsonb_array_length row_number rank dense_rank lag lead first_value last_value nth_value ntile percent_rank cume_dist like_escape"
+const operators = "+ - * / % ^ = <> != < > <= >= ~~ !~~ ~~* !~~* ~ !~ ~* !~* || -> ->> #> #>> @> <@ ? ?| ?&"
+
+// Union of PG17/18 pg_catalog functions callable with one composite-compatible
+// argument. PostgreSQL may resolve a missing qualified column as f(row).
+// Keep the list checked against the actual catalogs in integration tests.
+const compositeFunctions = "any_out any_value anycompatible_out anycompatiblenonarray_out anyelement_out anynonarray_out array_agg concat count cume_dist dense_rank first_value hash_record json_agg json_agg_strict json_build_array json_build_object jsonb_agg jsonb_agg_strict jsonb_build_array jsonb_build_object lag last_value lead max min mode num_nonnulls num_nulls percent_rank pg_collation_for pg_column_compression pg_column_size pg_column_toast_chunk_id pg_restore_attribute_stats pg_restore_relation_stats pg_typeof quote_literal quote_nullable rank record_out record_send row_to_json to_json to_jsonb"
+const sensitiveCatalogs = "pg_authid pg_shadow pg_auth_members pg_user_mapping pg_user_mappings pg_subscription pg_stat_activity pg_stat_replication pg_stat_wal_receiver pg_stat_subscription"
+
+func FunctionNames() []string         { return strings.Fields(Functions) }
+func OperatorNames() []string         { return strings.Fields(operators) }
+func SensitiveCatalogNames() []string { return strings.Fields(sensitiveCatalogs) }
 
 func deny(code string) *failure.Error {
 	return failure.New(3, code, "Use a supported read-only SELECT expression.")
@@ -26,7 +40,12 @@ func Validate(sql string) error {
 	}
 	tree, err := pg.Parse(sql)
 	if err != nil || len(tree.GetStmts()) == 0 {
-		return failure.New(2, "INVALID_SQL", "SQL could not be parsed.")
+		f := failure.New(2, "INVALID_SQL", "SQL could not be parsed. Check the indicated position.")
+		var pe *parser.Error
+		if errors.As(err, &pe) && pe.Cursorpos > 0 {
+			f.Position = pe.Cursorpos
+		}
+		return f
 	}
 	if len(tree.Stmts) != 1 {
 		return deny("MULTIPLE_STATEMENTS")
@@ -35,12 +54,15 @@ func Validate(sql string) error {
 	if n.GetSelectStmt() == nil {
 		return deny("POLICY_DENIED")
 	}
-	w := walker{}
+	w := walker{sql: sql}
 	return w.walk(n.ProtoReflect(), nil, 0)
 }
 
 type scope map[string]bool
-type walker struct{ nodes int }
+type walker struct {
+	nodes int
+	sql   string
+}
 
 func names(ns []*pg.Node) (string, bool) {
 	if len(ns) == 2 && ns[0].GetString_().GetSval() == "pg_catalog" {
@@ -64,9 +86,25 @@ func operator(ns []*pg.Node) bool {
 		return true
 	}
 	n, ok := names(ns)
-	return ok && member(n, "+ - * / % ^ = <> != < > <= >= ~~ !~~ ~~* !~~* || -> ->> #> #>> @> <@ ? ?| ?&")
+	return ok && member(n, operators)
 }
-func (w *walker) walk(m protoreflect.Message, s scope, depth int) error {
+func (w *walker) walk(m protoreflect.Message, s scope, depth int) (err error) {
+	// AST locations are byte offsets; report 1-based character positions.
+	defer func() {
+		var f *failure.Error
+		if errors.As(err, &f) && f.Node == "" {
+			if _, wrapper := m.Interface().(*pg.Node); !wrapper {
+				f.Node = string(m.Descriptor().Name())
+				if l := m.Descriptor().Fields().ByName("location"); l != nil {
+					pos := int(m.Get(l).Int())
+					if pos >= 0 && pos < len(w.sql) {
+						f.Position = utf8.RuneCountInString(w.sql[:pos]) + 1
+					}
+				}
+			}
+		}
+	}()
+
 	w.nodes++
 	if depth > maxDepth || w.nodes > maxNodes {
 		return failure.New(4, "AST_LIMIT_EXCEEDED", "SQL is too complex.")
@@ -80,9 +118,7 @@ func (w *walker) walk(m protoreflect.Message, s scope, depth int) error {
 		if x.IntoClause != nil || len(x.LockingClause) > 0 {
 			return deny("POLICY_DENIED")
 		}
-		if len(x.WindowClause) > 0 || len(x.ValuesLists) > 0 {
-			return deny("UNSUPPORTED_SYNTAX")
-		}
+
 		if x.WithClause != nil {
 			if len(x.WithClause.ProtoReflect().GetUnknown()) != 0 || x.WithClause.Recursive || len(x.WithClause.Ctes) > 64 {
 				return deny("UNSUPPORTED_SYNTAX")
@@ -105,15 +141,29 @@ func (w *walker) walk(m protoreflect.Message, s scope, depth int) error {
 			skipWith = true
 		}
 	case *pg.RangeVar:
+		if x.Schemaname == "pg_catalog" && member(x.Relname, sensitiveCatalogs) {
+			f := deny("SENSITIVE_CATALOG")
+			f.Name = x.Relname
+			f.Hint = "Direct access to this sensitive system relation is blocked."
+			return f
+		}
 		if x.Catalogname != "" || (x.Schemaname == "" && !s[x.Relname]) {
 			return deny("UNSUPPORTED_SYNTAX")
 		}
 	case *pg.FuncCall:
 		n, ok := names(x.Funcname)
-		if !ok || !member(n, "count sum avg min max lower upper length trim btrim ltrim rtrim abs round now date_trunc extract timezone") {
-			return deny("UNSUPPORTED_FUNCTION")
+		if !ok || !member(n, Functions) {
+			f := deny("UNSUPPORTED_FUNCTION")
+			var parts []string
+			for _, part := range x.Funcname {
+				if v := part.GetString_(); v != nil {
+					parts = append(parts, v.Sval)
+				}
+			}
+			f.Name = strings.Join(parts, ".")
+			return f
 		}
-		if x.Over != nil || x.AggWithinGroup || x.FuncVariadic {
+		if x.AggWithinGroup || x.FuncVariadic {
 			return deny("UNSUPPORTED_SYNTAX")
 		}
 	case *pg.A_Expr:
@@ -136,11 +186,24 @@ func (w *walker) walk(m protoreflect.Message, s scope, depth int) error {
 		if !ok || x.Setof || x.PctType || x.TypeOid != 0 || !member(n, "bool int2 int4 int8 numeric float4 float8 text varchar bpchar date time timestamp timestamptz interval uuid json jsonb bytea") {
 			return deny("UNSUPPORTED_SYNTAX")
 		}
-	case *pg.Node, *pg.CommonTableExpr, *pg.Alias, *pg.ResTarget, *pg.ColumnRef, *pg.A_Star, *pg.A_Const, *pg.String, *pg.Integer, *pg.Float, *pg.Boolean, *pg.BitString, *pg.List, *pg.BoolExpr, *pg.NullTest, *pg.BooleanTest, *pg.JoinExpr, *pg.RangeSubselect, *pg.TypeCast, *pg.CoalesceExpr, *pg.CaseExpr, *pg.CaseWhen, *pg.MinMaxExpr, *pg.SQLValueFunction:
+	case *pg.ColumnRef:
+		if len(x.Fields) > 1 {
+			n := x.Fields[len(x.Fields)-1].GetString_().GetSval()
+			if member(n, compositeFunctions) && !member(n, Functions) {
+				f := deny("UNSUPPORTED_FUNCTION")
+				f.Name = n
+				f.Hint = "Qualified identifier may resolve to an unsupported whole-row function."
+				return f
+			}
+		}
+	case *pg.Node, *pg.CommonTableExpr, *pg.Alias, *pg.ResTarget, *pg.WindowDef, *pg.A_ArrayExpr, *pg.RowExpr, *pg.A_Star, *pg.A_Const, *pg.String, *pg.Integer, *pg.Float, *pg.Boolean, *pg.BitString, *pg.List, *pg.BoolExpr, *pg.NullTest, *pg.BooleanTest, *pg.JoinExpr, *pg.RangeSubselect, *pg.TypeCast, *pg.CoalesceExpr, *pg.CaseExpr, *pg.CaseWhen, *pg.MinMaxExpr, *pg.SQLValueFunction:
 	default:
 		return deny("UNSUPPORTED_SYNTAX")
 	}
-	var err error
+	childDepth := depth + 1
+	if _, wrapper := m.Interface().(*pg.Node); wrapper {
+		childDepth = depth
+	}
 	m.Range(func(f protoreflect.FieldDescriptor, v protoreflect.Value) bool {
 		if skipWith && f.Name() == "with_clause" {
 			return true
@@ -151,14 +214,44 @@ func (w *walker) walk(m protoreflect.Message, s scope, depth int) error {
 		if f.IsList() {
 			l := v.List()
 			for i := 0; i < l.Len(); i++ {
-				if err = w.walk(l.Get(i).Message(), s, depth+1); err != nil {
+				if err = w.walk(l.Get(i).Message(), s, childDepth); err != nil {
 					return false
 				}
 			}
 		} else {
-			err = w.walk(v.Message(), s, depth+1)
+			err = w.walk(v.Message(), s, childDepth)
 		}
 		return err == nil
 	})
 	return err
+}
+
+// IdentifierAt extracts only an identifier token from the supplied SQL.
+// Never include the database error message or the value of a literal.
+func IdentifierAt(sql string, position int) string {
+	if position < 1 {
+		return ""
+	}
+	offset := 0
+	for i := 1; i < position; i++ {
+		if offset >= len(sql) {
+			return ""
+		}
+		_, size := utf8.DecodeRuneInString(sql[offset:])
+		offset += size
+	}
+	scan, e := pg.Scan(sql)
+	if e != nil {
+		return ""
+	}
+	for _, t := range scan.Tokens {
+		if int(t.Start) <= offset && offset < int(t.End) && (t.Token == pg.Token_IDENT || t.Token == pg.Token_UIDENT) {
+			name := sql[t.Start:t.End]
+			if len(name) <= 128 {
+				return name
+			}
+			return ""
+		}
+	}
+	return ""
 }

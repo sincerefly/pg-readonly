@@ -19,6 +19,8 @@ type Buffer struct {
 	b                   bytes.Buffer
 	rows, maxRows, cols int
 	maxBytes            int
+	truncate            bool
+	truncated           bool
 }
 
 func limit(code string, n int) *failure.Error {
@@ -27,10 +29,13 @@ func limit(code string, n int) *failure.Error {
 	return e
 }
 func New(fields []pgconn.FieldDescription, maxRows, maxBytes int) (*Buffer, error) {
+	return NewOptions(fields, maxRows, maxBytes, false)
+}
+func NewOptions(fields []pgconn.FieldDescription, maxRows, maxBytes int, truncate bool) (*Buffer, error) {
 	if len(fields) > MaxColumns {
 		return nil, limit("COLUMN_LIMIT_EXCEEDED", MaxColumns)
 	}
-	b := &Buffer{maxRows: maxRows, maxBytes: maxBytes, cols: len(fields)}
+	b := &Buffer{maxRows: maxRows, maxBytes: maxBytes, cols: len(fields), truncate: truncate}
 	cols := make([]Column, len(fields))
 	for i, f := range fields {
 		if f.Format != 0 {
@@ -38,7 +43,7 @@ func New(fields []pgconn.FieldDescription, maxRows, maxBytes int) (*Buffer, erro
 		}
 		cols[i] = Column{f.Name, f.DataTypeOID}
 	}
-	data, err := json.Marshal(cols)
+	data, err := marshal(cols)
 	if err != nil {
 		return nil, err
 	}
@@ -55,7 +60,11 @@ func New(fields []pgconn.FieldDescription, maxRows, maxBytes int) (*Buffer, erro
 }
 func (b *Buffer) add(p []byte) error {
 	// Reserve final ]} and newline throughout encoding.
-	if len(p) > b.maxBytes-3-b.b.Len() {
+	reserve := 3
+	if b.truncate {
+		reserve += len(`,"truncated":true`)
+	}
+	if len(p) > b.maxBytes-reserve-b.b.Len() {
 		return limit("RESULT_TOO_LARGE", b.maxBytes)
 	}
 	_, err := b.b.Write(p)
@@ -63,6 +72,10 @@ func (b *Buffer) add(p []byte) error {
 }
 func (b *Buffer) Row(vals [][]byte) error {
 	if b.rows >= b.maxRows {
+		if b.truncate {
+			b.truncated = true
+			return nil
+		}
 		return limit("ROW_LIMIT_EXCEEDED", b.maxRows)
 	}
 	if len(vals) != b.cols {
@@ -91,7 +104,7 @@ func (b *Buffer) Row(vals [][]byte) error {
 		if len(v) > b.maxBytes-3-b.b.Len() {
 			return limit("RESULT_TOO_LARGE", b.maxBytes)
 		}
-		p, err := json.Marshal(string(v))
+		p, err := marshal(string(v))
 		if err != nil {
 			return err
 		}
@@ -105,4 +118,20 @@ func (b *Buffer) Row(vals [][]byte) error {
 	b.rows++
 	return nil
 }
-func (b *Buffer) Finish() []byte { b.b.WriteString("]}\n"); return b.b.Bytes() }
+func (b *Buffer) Finish() []byte {
+	b.b.WriteByte(']')
+	if b.truncated {
+		b.b.WriteString(`,"truncated":true`)
+	}
+	b.b.WriteString("}\n")
+	return b.b.Bytes()
+}
+func marshal(v any) ([]byte, error) {
+	var b bytes.Buffer
+	e := json.NewEncoder(&b)
+	e.SetEscapeHTML(false)
+	if err := e.Encode(v); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(b.Bytes(), []byte("\n")), nil
+}

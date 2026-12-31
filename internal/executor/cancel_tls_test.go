@@ -75,6 +75,8 @@ func TestCancelRequestTLS(t *testing.T) {
 			}
 			defer c.Close(ctx)
 			if tc.abort {
+				// Mark the connection busy as it is during a partially read result.
+				_ = c.StartPipeline(ctx)
 				abort(c)
 			} else {
 				err = c.CancelRequest(ctx)

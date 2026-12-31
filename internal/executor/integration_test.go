@@ -4,14 +4,18 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgproto3"
 	"github.com/sincerefly/pg-readonly/internal/config"
 	"github.com/sincerefly/pg-readonly/internal/failure"
+	"github.com/sincerefly/pg-readonly/internal/policy"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -32,6 +36,10 @@ func TestIntegration(t *testing.T) {
 		t.Fatal("fixture connect failed")
 	}
 	defer conn.Close(ctx)
+	app, err := one(ctx, conn, "SELECT pg_catalog.current_setting('application_name')", nil)
+	if err != nil || len(app) != 1 || app[0] != "pg-readonly/dev" {
+		t.Fatal("missing application_name")
+	}
 	for _, sql := range []string{"CREATE TABLE IF NOT EXISTS public.pgro_test (id bigint)", "TRUNCATE public.pgro_test", "INSERT INTO public.pgro_test VALUES (42)", "BEGIN READ ONLY"} {
 		if e = command(ctx, conn, sql, nil); e != nil {
 			t.Fatal(e)
@@ -48,6 +56,10 @@ func TestIntegration(t *testing.T) {
 		{"SELECT id FROM public.pgro_test WHERE false", "\"rows\":[]"},
 		{"WITH x AS (SELECT id FROM public.pgro_test) SELECT count(*) FROM x", "\"1\""},
 		{"SELECT '中文' AS x, 'null' AS x", "中文"},
+		{"SELECT to_char(now(),'YYYY'), date_part('year',now()), substring('abc' from 1 for 2), replace('ab','a','c'), concat('a','b'), floor(1.5), jsonb_array_length('[1]'::jsonb)", "ab"},
+		{"SELECT 'aaa' ~ 'a', ARRAY[1,2], (1,2)<(2,3), 'a%' LIKE 'a!%' ESCAPE '!'", "{1,2}"},
+		{"SELECT row_number() OVER (ORDER BY id), sum(id) OVER () FROM public.pgro_test", "42"},
+		{"VALUES (1,2),(3,4)", "3"},
 	} {
 		out, e := Run(ctx, dsn, tc.sql, 100)
 		if e != nil || !json.Valid(out) || !strings.Contains(string(out), tc.contains) {
@@ -182,10 +194,17 @@ func TestIntegrationProtocol(t *testing.T) {
 		}
 		log := trace.String()
 		found := false
+		syncs := 0
 		for _, line := range strings.Split(log, "\n") {
+			if !found && strings.HasPrefix(line, "F\tSync\t") {
+				syncs++
+			}
 			if strings.Contains(line, "wire_marker") {
 				if !strings.Contains(line, "Parse") || !strings.Contains(line, query) {
 					t.Fatal("unexpected user SQL protocol")
+				}
+				if syncs != 2 {
+					t.Fatalf("expected 2 initialization Sync messages before user SQL, got %d", syncs)
 				}
 				found = true
 			}
@@ -196,6 +215,80 @@ func TestIntegrationProtocol(t *testing.T) {
 		}
 		if !found {
 			t.Fatal("did not observe exact Parse SQL")
+		}
+	}
+}
+
+func TestIntegrationCompositeCatalog(t *testing.T) {
+	dsn := os.Getenv("PG_READONLY_TEST_DSN")
+	if dsn == "" {
+		t.Skip("requires temporary TLS PostgreSQL")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cfg, e := config.Parse(dsn)
+	if e != nil {
+		t.Fatal(e)
+	}
+	c, e := pgconn.ConnectConfig(ctx, cfg)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer c.Close(ctx)
+	r := c.ExecParams(ctx, `SELECT DISTINCT proname FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid=p.pronamespace JOIN pg_catalog.pg_type t ON t.oid=p.proargtypes[0] WHERE n.nspname='pg_catalog' AND p.pronargs>=1 AND p.pronargs-p.pronargdefaults<=1 AND (t.typtype='c' OR t.typname IN ('record','any','anyelement','anynonarray','anycompatible','anycompatiblenonarray'))`, nil, nil, nil, nil)
+	allowed := map[string]bool{}
+	for _, n := range policy.FunctionNames() {
+		allowed[n] = true
+	}
+	for r.NextRow() {
+		n := string(r.Values()[0])
+		if !allowed[n] && policy.Validate("SELECT t."+n+" FROM public.t t") == nil {
+			t.Errorf("unblocked whole-row function: %s", n)
+		}
+	}
+	if _, e = r.Close(); e != nil {
+		t.Fatal(e)
+	}
+}
+
+type closeErrorConn struct{ net.Conn }
+
+func (c closeErrorConn) Close() error { _ = c.Conn.Close(); return errors.New("fixture close failure") }
+func TestIntegrationCleanup(t *testing.T) {
+	dsn := os.Getenv("PG_READONLY_TEST_DSN")
+	if dsn == "" {
+		t.Skip("requires temporary TLS PostgreSQL")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	for _, sql := range []string{"SELECT 42", "SELECT 1/0"} {
+		cfg, e := config.Parse(dsn)
+		if e != nil {
+			t.Fatal(e)
+		}
+		var dials atomic.Int32
+		dial := cfg.DialFunc
+		cfg.DialFunc = func(ctx context.Context, network, address string) (net.Conn, error) {
+			dials.Add(1)
+			c, e := dial(ctx, network, address)
+			if e != nil {
+				return nil, e
+			}
+			return closeErrorConn{c}, nil
+		}
+		c, e := pgconn.ConnectConfig(ctx, cfg)
+		if e != nil {
+			t.Fatal("fixture connect failed")
+		}
+		out, e := execute(ctx, c, sql, 10)
+		if sql == "SELECT 42" && (e != nil || !strings.Contains(string(out), "42")) {
+			t.Fatalf("completed result discarded: %v", e)
+		}
+		if sql == "SELECT 1/0" && (e == nil || out != nil) {
+			t.Fatal("database error was not propagated")
+		}
+		if dials.Load() != 1 {
+			t.Fatalf("idle connection opened %d sockets", dials.Load())
 		}
 	}
 }

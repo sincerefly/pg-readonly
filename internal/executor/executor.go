@@ -13,14 +13,23 @@ import (
 
 const cleanupBudget = 2 * time.Second
 
+type Options struct {
+	MaxRows  int
+	Truncate bool
+	Version  string
+}
+
 func Run(ctx context.Context, dsn, sql string, maxRows int) ([]byte, error) {
+	return RunOptions(ctx, dsn, sql, Options{MaxRows: maxRows, Version: "dev"})
+}
+func RunOptions(ctx context.Context, dsn, sql string, opts Options) ([]byte, error) {
 	if err := policy.Validate(sql); err != nil {
 		return nil, err
 	}
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
-	cfg, err := config.Parse(dsn)
+	cfg, err := config.ParseVersion(dsn, opts.Version)
 	if err != nil {
 		return nil, err
 	}
@@ -30,16 +39,19 @@ func Run(ctx context.Context, dsn, sql string, maxRows int) ([]byte, error) {
 	cc, cancel := context.WithTimeout(ctx, 5*time.Second)
 	conn, err := pgconn.ConnectConfig(cc, cfg)
 	if err != nil {
-		f := failure.From(cc, err, "CONNECTION_FAILED")
+		f := failure.Connection(ctx, cc, err)
 		cancel()
 		return nil, f
 	}
 	cancel()
-	return execute(ctx, conn, sql, maxRows)
+	return executeOptions(ctx, conn, sql, opts)
 }
 
 // execute is called only after policy validation and connection configuration.
 func execute(ctx context.Context, conn *pgconn.PgConn, sql string, maxRows int) ([]byte, error) {
+	return executeOptions(ctx, conn, sql, Options{MaxRows: maxRows})
+}
+func executeOptions(ctx context.Context, conn *pgconn.PgConn, sql string, opts Options) ([]byte, error) {
 	var err error
 	finished := false
 	defer func() {
@@ -51,7 +63,9 @@ func execute(ctx context.Context, conn *pgconn.PgConn, sql string, maxRows int) 
 		return nil, unconfirmed()
 	}
 	if err = initialize(ctx, conn); err != nil {
-		return nil, err
+		f := failure.From(ctx, err, "INITIALIZATION_FAILED")
+		f.Position = 0
+		return nil, f
 	}
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
@@ -63,7 +77,7 @@ func execute(ctx context.Context, conn *pgconn.PgConn, sql string, maxRows int) 
 	// Field descriptions may be populated only after the first NextRow.
 	hasRow := r.NextRow()
 	fields := r.FieldDescriptions()
-	b, err := result.New(fields, maxRows, result.MaxBytes)
+	b, err := result.NewOptions(fields, opts.MaxRows, result.MaxBytes, opts.Truncate)
 	if err != nil {
 		return nil, err
 	}
@@ -79,17 +93,11 @@ func execute(ctx context.Context, conn *pgconn.PgConn, sql string, maxRows int) 
 	if conn.TxStatus() != 'T' {
 		return nil, unconfirmed()
 	}
-	if err = command(ctx, conn, "ROLLBACK", nil); err != nil {
-		return nil, err
-	}
-	if conn.TxStatus() != 'I' {
-		return nil, unconfirmed()
-	}
+	// The terminal ReadyForQuery confirmed an open read-only transaction.
+	// Disconnect rolls it back; cleanup errors cannot invalidate completed rows.
 	clean, cancelClean := context.WithTimeout(context.Background(), cleanupBudget)
-	defer cancelClean()
-	if err = conn.Close(clean); err != nil {
-		return nil, err
-	}
+	_ = conn.Close(clean)
+	cancelClean()
 	finished = true
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
@@ -127,19 +135,13 @@ func one(ctx context.Context, c *pgconn.PgConn, sql string, args [][]byte) ([]st
 	return row, nil
 }
 func initialize(ctx context.Context, c *pgconn.PgConn) error {
-	if err := command(ctx, c, "BEGIN READ ONLY", nil); err != nil {
-		return err
-	}
-	if c.TxStatus() != 'T' {
-		return unconfirmed()
-	}
 	// Verify fixed settings and read existing timeout values in milliseconds.
-	row, err := one(ctx, c, `SELECT pg_catalog.current_setting('transaction_read_only'), pg_catalog.current_setting('client_encoding'), pg_catalog.current_setting('standard_conforming_strings'), pg_catalog.current_setting('search_path'), pg_catalog.current_setting('TimeZone'), pg_catalog.current_setting('DateStyle'), pg_catalog.current_setting('IntervalStyle'), pg_catalog.current_setting('bytea_output'), pg_catalog.current_setting('extra_float_digits'), (SELECT setting FROM pg_catalog.pg_settings WHERE name='statement_timeout'), (SELECT setting FROM pg_catalog.pg_settings WHERE name='lock_timeout'), (SELECT setting FROM pg_catalog.pg_settings WHERE name='idle_in_transaction_session_timeout'), pg_catalog.current_setting('server_version_num'), pg_catalog.current_setting('server_encoding')`, nil)
+	row, err := pipelinePair(ctx, c, "BEGIN READ ONLY", nil, `SELECT pg_catalog.current_setting('transaction_read_only'), pg_catalog.current_setting('client_encoding'), pg_catalog.current_setting('standard_conforming_strings'), pg_catalog.current_setting('search_path'), pg_catalog.current_setting('TimeZone'), pg_catalog.current_setting('DateStyle'), pg_catalog.current_setting('IntervalStyle'), pg_catalog.current_setting('bytea_output'), pg_catalog.current_setting('extra_float_digits'), (SELECT setting FROM pg_catalog.pg_settings WHERE name='statement_timeout'), (SELECT setting FROM pg_catalog.pg_settings WHERE name='lock_timeout'), (SELECT setting FROM pg_catalog.pg_settings WHERE name='idle_in_transaction_session_timeout'), pg_catalog.current_setting('server_version_num'), pg_catalog.current_setting('server_encoding')`, nil)
 	if err != nil {
 		return err
 	}
 	want := []string{"on", "UTF8", "on", "pg_catalog", "UTC", "ISO, YMD", "iso_8601", "hex", "3"}
-	if len(row) != 14 || row[13] != "UTF8" {
+	if c.TxStatus() != 'T' || len(row) != 14 || row[13] != "UTF8" {
 		return unconfirmed()
 	}
 	for i, v := range want {
@@ -172,19 +174,12 @@ func initialize(ctx context.Context, c *pgconn.PgConn) error {
 		return e
 	}
 	settings := [][]byte{[]byte(strconv.FormatInt(statement, 10)), []byte(strconv.FormatInt(lock, 10)), []byte(strconv.FormatInt(idle, 10))}
-	got, err := one(ctx, c, `SELECT pg_catalog.set_config('statement_timeout',$1,true), pg_catalog.set_config('lock_timeout',$2,true), pg_catalog.set_config('idle_in_transaction_session_timeout',$3,true), pg_catalog.current_setting('transaction_read_only')`, settings)
+	got, err := pipelinePair(ctx, c, `SELECT pg_catalog.set_config('statement_timeout',$1,true), pg_catalog.set_config('lock_timeout',$2,true), pg_catalog.set_config('idle_in_transaction_session_timeout',$3,true)`, settings, `SELECT (SELECT setting FROM pg_catalog.pg_settings WHERE name='statement_timeout'), (SELECT setting FROM pg_catalog.pg_settings WHERE name='lock_timeout'), (SELECT setting FROM pg_catalog.pg_settings WHERE name='idle_in_transaction_session_timeout'), pg_catalog.current_setting('transaction_read_only')`, nil)
+
 	if err != nil {
 		return err
 	}
-	if len(got) != 4 || got[3] != "on" || c.TxStatus() != 'T' {
-		return unconfirmed()
-	}
-	// set_config's returned text may be formatted in time units. Re-read numeric values.
-	got, err = one(ctx, c, `SELECT (SELECT setting FROM pg_catalog.pg_settings WHERE name='statement_timeout'), (SELECT setting FROM pg_catalog.pg_settings WHERE name='lock_timeout'), (SELECT setting FROM pg_catalog.pg_settings WHERE name='idle_in_transaction_session_timeout'), pg_catalog.current_setting('transaction_read_only')`, nil)
-	if err != nil {
-		return err
-	}
-	if len(got) != 4 || got[3] != "on" {
+	if c.TxStatus() != 'T' || len(got) != 4 || got[3] != "on" {
 		return unconfirmed()
 	}
 	for i, v := range settings {
@@ -211,8 +206,10 @@ func abort(c *pgconn.PgConn) {
 	ctx, cancel := context.WithTimeout(context.Background(), cleanupBudget)
 	defer cancel()
 	if !c.IsClosed() {
-		_ = c.CancelRequest(ctx)
-		_ = c.Conn().Close()
+		if c.IsBusy() {
+			_ = c.CancelRequest(ctx)
+			_ = c.Conn().Close()
+		}
 		_ = c.Close(ctx)
 		return
 	}
@@ -222,4 +219,63 @@ func abort(c *pgconn.PgConn) {
 	case <-ctx.Done():
 		_ = c.Conn().Close()
 	}
+}
+
+// pipelinePair submits only fixed initialization statements. User SQL cannot
+// enter this pipeline, and a Sync result must be consumed before execution.
+func pipelinePair(ctx context.Context, c *pgconn.PgConn, first string, args [][]byte, second string, secondArgs [][]byte) (row []string, err error) {
+	p := c.StartPipeline(ctx)
+	defer func() {
+		if e := p.Close(); err == nil && e != nil {
+			err = e
+			row = nil
+		}
+	}()
+	p.SendQueryParams(first, args, nil, nil, nil)
+	p.SendQueryParams(second, secondArgs, nil, nil, nil)
+	if err = p.Sync(); err != nil {
+		return nil, err
+	}
+	firstResult, e := p.GetResults()
+	if e != nil {
+		return nil, e
+	}
+	r, ok := firstResult.(*pgconn.ResultReader)
+	if !ok {
+		return nil, unconfirmed()
+	}
+	if _, e = r.Close(); e != nil {
+		return nil, e
+	}
+	secondResult, e := p.GetResults()
+	if e != nil {
+		return nil, e
+	}
+	r, ok = secondResult.(*pgconn.ResultReader)
+	if !ok {
+		return nil, unconfirmed()
+	}
+	if !r.NextRow() {
+		if _, e = r.Close(); e != nil {
+			return nil, e
+		}
+		return nil, unconfirmed()
+	}
+	for _, v := range r.Values() {
+		row = append(row, string(v))
+	}
+	if r.NextRow() {
+		return nil, unconfirmed()
+	}
+	if _, e = r.Close(); e != nil {
+		return nil, e
+	}
+	syncResult, e := p.GetResults()
+	if e != nil {
+		return nil, e
+	}
+	if _, ok = syncResult.(*pgconn.PipelineSync); !ok {
+		return nil, unconfirmed()
+	}
+	return row, nil
 }

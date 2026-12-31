@@ -33,3 +33,12 @@ func TestBlockedInput(t *testing.T) {
 		t.Fatalf("exit=%d", got)
 	}
 }
+
+func TestHelpCapabilities(t *testing.T) {
+	for _, args := range [][]string{{"--help"}, {"query", "--help"}, {"capabilities"}} {
+		var out, err bytes.Buffer
+		if code := Run(context.Background(), args, strings.NewReader(""), &out, &err, ""); code != 0 || out.Len() == 0 || err.Len() != 0 {
+			t.Fatalf("%v code=%d stderr=%s", args, code, err.String())
+		}
+	}
+}
