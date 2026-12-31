@@ -15,3 +15,5 @@ docker exec -u postgres "$container" psql -v ON_ERROR_STOP=1 -c "ALTER SYSTEM SE
 port="$(docker port "$container" 5432/tcp | head -1 | cut -d: -f2)"
 export PG_READONLY_TEST_DSN="postgresql://postgres:fixture-password@localhost:$port/postgres?sslmode=verify-full&sslrootcert=$tmp/server.crt"
 go test -count=1 -race ./internal/executor -run TestIntegration -v
+CGO_ENABLED=1 go build -trimpath -o "$tmp/pg-readonly" ./cmd/pg-readonly
+python3 tests/cli-integration.py "$tmp/pg-readonly"

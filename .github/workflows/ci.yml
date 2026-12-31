@@ -45,7 +45,7 @@ jobs:
         include:
           - runner: ubuntu-24.04
             arch: amd64
-          - runner: macos-14
+          - runner: macos-15
             arch: arm64
     runs-on: ${{ matrix.runner }}
     steps:
