@@ -38,6 +38,8 @@ func TestPolicy(t *testing.T) {
 		"SELECT t.row_to_json,t.pg_column_size FROM public.t t",
 		"SELECT t.pg_restore_attribute_stats FROM public.t t",
 		"SELECT * FROM pg_catalog.pg_authid", "SELECT * FROM pg_catalog.pg_stat_activity",
+		"SELECT * FROM pg_catalog.pg_stats", "SELECT * FROM pg_catalog.pg_hba_file_rules",
+		"SELECT * FROM pg_catalog.pg_statistic", "SELECT * FROM pg_catalog.pg_largeobject",
 		"SELECT repeat('a',100)", "SELECT lpad('a',100)", "SELECT lower(pg_sleep(1)::text)",
 		"SELECT ARRAY[pg_sleep(1)]", "VALUES (pg_sleep(1))",
 		"SELECT count(*) OVER (ORDER BY pg_sleep(1))",
@@ -103,11 +105,31 @@ func FuzzValidate(f *testing.F) {
 func TestDiagnostic(t *testing.T) {
 	for _, tc := range []struct{ sql, code, name string }{
 		{"SELECT 1 +", "INVALID_SQL", ""},
+		{"SELECT * FROM small", "SCHEMA_REQUIRED", "small"},
+		{"SELECT * FROM pg_catalog.pg_stats", "SENSITIVE_CATALOG", "pg_stats"},
 		{"SELECT '中文', pg_sleep(1)", "UNSUPPORTED_FUNCTION", "pg_sleep"},
 	} {
 		var f *failure.Error
 		if !errors.As(Validate(tc.sql), &f) || f.Code != tc.code || f.Name != tc.name || f.Position == 0 {
 			t.Fatalf("missing diagnostic: %+v", f)
+		}
+	}
+}
+
+func TestIdentifierAt(t *testing.T) {
+	for _, tc := range []struct{ sql, at, want string }{
+		{"SELECT * FROM public.missing", "public", "public.missing"},
+		{"SELECT s.nope FROM public.small s", "s.nope", "s.nope"},
+		{"SELECT s.nope FROM public.small s", "nope", "s.nope"},
+		{"SELECT '中文', s . nope FROM public.t s", "s . nope", "s.nope"},
+		{"SELECT s./* private comment */user FROM public.t s", "s.", "s.user"},
+		{`SELECT "表" . "列名" FROM public.t`, `"表"`, `"表"."列名"`},
+		{"SELECT 'secret'", "'secret'", ""},
+		{"SELECT " + strings.Repeat("a", 129), strings.Repeat("a", 129), ""},
+	} {
+		position := len([]rune(tc.sql[:strings.Index(tc.sql, tc.at)])) + 1
+		if got := IdentifierAt(tc.sql, position); got != tc.want {
+			t.Errorf("%q at %q: got %q want %q", tc.sql, tc.at, got, tc.want)
 		}
 	}
 }

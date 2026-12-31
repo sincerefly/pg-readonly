@@ -118,6 +118,10 @@ func (b *Buffer) Row(vals [][]byte) error {
 	b.rows++
 	return nil
 }
+
+// Truncated reports that a complete extra row was observed.
+func (b *Buffer) Truncated() bool { return b.truncated }
+
 func (b *Buffer) Finish() []byte {
 	b.b.WriteByte(']')
 	if b.truncated {

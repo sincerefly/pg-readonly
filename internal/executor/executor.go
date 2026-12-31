@@ -85,6 +85,19 @@ func executeOptions(ctx context.Context, conn *pgconn.PgConn, sql string, opts O
 		if err = b.Row(r.Values()); err != nil {
 			return nil, err
 		}
+		if b.Truncated() {
+			// An actual extra DataRow proves truncation. Do not call
+			// ResultReader.Close: it drains the rest of the query.
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			abort(conn)
+			finished = true
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return b.Finish(), nil
+		}
 		hasRow = r.NextRow()
 	}
 	if _, err = r.Close(); err != nil {

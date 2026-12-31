@@ -50,8 +50,14 @@ func TestHTMLAndTruncate(t *testing.T) {
 	if e = b.Row([][]byte{[]byte("<a>&")}); e != nil {
 		t.Fatal(e)
 	}
+	if b.Truncated() {
+		t.Fatal("exact row limit is not proof of truncation")
+	}
 	if e = b.Row([][]byte{[]byte("discard")}); e != nil {
 		t.Fatal(e)
+	}
+	if !b.Truncated() {
+		t.Fatal("additional row must mark truncation")
 	}
 	out := string(b.Finish())
 	if !strings.Contains(out, "<a>&") || !strings.Contains(out, `"truncated":true`) || strings.Contains(out, "discard") {

@@ -57,3 +57,34 @@ print("CLI diagnostic and truncation tests passed")
 
 late = query("SELECT 10 / id FROM (VALUES (1),(0)) AS t(id)", "--max-rows", "1", "--truncate")
 assert late.returncode == 1 and late.stdout == b""
+
+# An error before observing an extra valid row must remain a failure.
+assert json.loads(late.stderr)["error"]["sqlstate"] == "22012"
+
+# An error after the extra row is not observed by early truncation.
+after = query("SELECT 10 / id FROM (VALUES (1),(2),(0)) AS t(id)", "--max-rows", "1", "--truncate")
+assert after.returncode == 0 and after.stderr == b""
+assert json.loads(after.stdout)["rows"] == [["10"]]
+assert json.loads(after.stdout)["truncated"] is True
+exact = query("SELECT 1", "--max-rows", "1", "--truncate")
+assert exact.returncode == 0 and "truncated" not in json.loads(exact.stdout)
+empty = query("SELECT 1 WHERE false", "--max-rows", "1", "--truncate")
+assert empty.returncode == 0 and json.loads(empty.stdout)["rows"] == []
+assert "truncated" not in json.loads(empty.stdout)
+for sql, state, name in [
+    ("SELECT * FROM public.missing", "42P01", "public.missing"),
+    ("SELECT s.nope FROM public.pgro_test s", "42703", "s.nope"),
+    ('SELECT s."不存在" FROM public.pgro_test s', "42703", 's."不存在"'),
+]:
+    result = query(sql)
+    assert result.returncode == 1 and not result.stdout
+    error = json.loads(result.stderr)["error"]
+    assert error["sqlstate"] == state and error["name"] == name, error
+schema = query("SELECT * FROM pgro_test")
+assert schema.returncode == 3 and not schema.stdout
+error = json.loads(schema.stderr)["error"]
+assert error["code"] == "SCHEMA_REQUIRED" and error["name"] == "pgro_test"
+for relation in ("pg_stats", "pg_hba_file_rules", "pg_statistic", "pg_largeobject"):
+    blocked = query(f"SELECT * FROM pg_catalog.{relation}")
+    assert blocked.returncode == 3 and not blocked.stdout
+    assert json.loads(blocked.stderr)["error"]["code"] == "SENSITIVE_CATALOG"

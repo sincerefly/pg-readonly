@@ -20,7 +20,7 @@ const operators = "+ - * / % ^ = <> != < > <= >= ~~ !~~ ~~* !~~* ~ !~ ~* !~* || 
 // argument. PostgreSQL may resolve a missing qualified column as f(row).
 // Keep the list checked against the actual catalogs in integration tests.
 const compositeFunctions = "any_out any_value anycompatible_out anycompatiblenonarray_out anyelement_out anynonarray_out array_agg concat count cume_dist dense_rank first_value hash_record json_agg json_agg_strict json_build_array json_build_object jsonb_agg jsonb_agg_strict jsonb_build_array jsonb_build_object lag last_value lead max min mode num_nonnulls num_nulls percent_rank pg_collation_for pg_column_compression pg_column_size pg_column_toast_chunk_id pg_restore_attribute_stats pg_restore_relation_stats pg_typeof quote_literal quote_nullable rank record_out record_send row_to_json to_json to_jsonb"
-const sensitiveCatalogs = "pg_authid pg_shadow pg_auth_members pg_user_mapping pg_user_mappings pg_subscription pg_stat_activity pg_stat_replication pg_stat_wal_receiver pg_stat_subscription"
+const sensitiveCatalogs = "pg_authid pg_shadow pg_auth_members pg_user_mapping pg_user_mappings pg_subscription pg_stat_activity pg_stat_replication pg_stat_wal_receiver pg_stat_subscription pg_stats pg_hba_file_rules pg_statistic pg_largeobject"
 
 func FunctionNames() []string         { return strings.Fields(Functions) }
 func OperatorNames() []string         { return strings.Fields(operators) }
@@ -147,8 +147,14 @@ func (w *walker) walk(m protoreflect.Message, s scope, depth int) (err error) {
 			f.Hint = "Direct access to this sensitive system relation is blocked."
 			return f
 		}
-		if x.Catalogname != "" || (x.Schemaname == "" && !s[x.Relname]) {
+		if x.Catalogname != "" {
 			return deny("UNSUPPORTED_SYNTAX")
+		}
+		if x.Schemaname == "" && !s[x.Relname] {
+			f := deny("SCHEMA_REQUIRED")
+			f.Name = x.Relname
+			f.Hint = "Qualify the table with its schema (e.g. public.table_name)."
+			return f
 		}
 	case *pg.FuncCall:
 		n, ok := names(x.Funcname)
@@ -226,7 +232,7 @@ func (w *walker) walk(m protoreflect.Message, s scope, depth int) (err error) {
 	return err
 }
 
-// IdentifierAt extracts only an identifier token from the supplied SQL.
+// IdentifierAt extracts a dotted identifier chain from the supplied SQL.
 // Never include the database error message or the value of a literal.
 func IdentifierAt(sql string, position int) string {
 	if position < 1 {
@@ -244,9 +250,47 @@ func IdentifierAt(sql string, position int) string {
 	if e != nil {
 		return ""
 	}
-	for _, t := range scan.Tokens {
-		if int(t.Start) <= offset && offset < int(t.End) && (t.Token == pg.Token_IDENT || t.Token == pg.Token_UIDENT) {
-			name := sql[t.Start:t.End]
+	var tokens []*pg.ScanToken
+	for _, token := range scan.Tokens {
+		if token.Token != pg.Token_SQL_COMMENT && token.Token != pg.Token_C_COMMENT {
+			tokens = append(tokens, token)
+		}
+	}
+	isIdentifier := func(i int) bool {
+		if i < 0 || i >= len(tokens) {
+			return false
+		}
+		t := tokens[i]
+		return t.Token == pg.Token_IDENT || t.Token == pg.Token_UIDENT ||
+			t.KeywordKind == pg.KeywordKind_UNRESERVED_KEYWORD || t.KeywordKind == pg.KeywordKind_COL_NAME_KEYWORD
+	}
+	isAttribute := func(i int) bool {
+		// PostgreSQL allows keywords as attributes after a dot.
+		return isIdentifier(i) || (i >= 0 && i < len(tokens) && tokens[i].KeywordKind != pg.KeywordKind_NO_KEYWORD)
+	}
+	isDot := func(i int) bool {
+		return i >= 0 && i < len(tokens) && sql[tokens[i].Start:tokens[i].End] == "."
+	}
+	for i, t := range tokens {
+		if int(t.Start) <= offset && offset < int(t.End) && (isIdentifier(i) || (isDot(i-1) && isAttribute(i))) {
+			first, last := i, i
+			for isDot(first - 1) {
+				if !isIdentifier(first-2) && !(isDot(first-3) && isAttribute(first-2)) {
+					return ""
+				}
+				first -= 2
+			}
+			for isDot(last + 1) {
+				if !isAttribute(last + 2) {
+					return ""
+				}
+				last += 2
+			}
+			var parts []string
+			for j := first; j <= last; j += 2 {
+				parts = append(parts, sql[tokens[j].Start:tokens[j].End])
+			}
+			name := strings.Join(parts, ".")
 			if len(name) <= 128 {
 				return name
 			}

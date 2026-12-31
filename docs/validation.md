@@ -54,3 +54,11 @@ On a temporary PG 17.12 database, the TLS pass-through proxy in `tests/latency.p
 This local approximation shows improved latency and removal of the unnecessary cancel connection. Exact timings depend on network packet grouping and machine load. CI asserts two initialization Sync messages and one dial on a normal SQL failure, which avoids fragile wall-clock thresholds.
 
 Local unit/race and vet checks, both PostgreSQL integration suites, CLI tests and 10-second invariant fuzzing (29,239 executions) passed.
+
+## v0.1.2 follow-up
+
+- Early truncation now stops after one complete extra DataRow, attempts TLS cancellation and disconnects without draining the remainder. A real integration fixture sends early 4 KiB rows followed by a deliberately slow tail: protocol tracing confirms exactly two DataRow messages for max-rows=1, connection closure, and no remaining active marked query. The fixture completed in about 90–100 ms on temporary PG17.12 and PG18.7 servers; this is a local observation, not a general latency guarantee.
+- CLI integration covers zero/exact/overflow rows, an error before the extra row (failure), an error after the extra row (truncated success), qualified and quoted identifiers, missing schema and the four additional sensitive catalogs.
+- Only successful socket connections are counted in the cleanup test, so IPv6-to-IPv4 fallback does not create a false failure.
+- Native Linux builds and release packaging now check the highest required glibc symbol version against the 2.34 baseline. Locally built artifacts required GLIBC_2.34.
+- Local Go vet, race tests, real PG17.12/18.7 TLS integration and CLI tests passed. Temporary PostgreSQL instances are isolated fixtures.

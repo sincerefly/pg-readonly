@@ -14,7 +14,7 @@ Build with Go 1.26.12 or later and a C compiler (CGO is required by the PostgreS
 CGO_ENABLED=1 go build -o pg-readonly ./cmd/pg-readonly
 ```
 
-For published versions, download a native archive and verify SHA256SUMS from [Releases](https://github.com/sincerefly/pg-readonly/releases).
+For published versions, download a native archive and verify SHA256SUMS from [Releases](https://github.com/sincerefly/pg-readonly/releases). The Linux amd64 archive requires glibc 2.34 or later (e.g. Debian 12 or Ubuntu 22.04; not Debian 11). On older Linux distributions, build from source with a compatible Go toolchain and C compiler.
 
 ## Query
 
@@ -39,8 +39,8 @@ Use `pg-readonly --help` for syntax, or `pg-readonly capabilities` for machine-r
 - No DML, DDL, COPY, row locks, SELECT INTO, recursive CTEs, table functions, EXPLAIN or transaction/session commands.
 - Only UTF8 server databases are supported. Fixed session settings include UTF8, standard_conforming_strings=on, search_path=pg_catalog, UTC, ISO/YMD, ISO-8601 intervals, hexadecimal bytea and extra_float_digits=3. UTC/date settings affect query semantics. Specify a business time zone explicitly.
 - 64 KiB SQL, 30 seconds total request budget, 5 seconds connection, 2 seconds lock wait, 1,000 rows, 128 columns, 8 MiB encoded JSON. Lower request limits with flags. A 16 MiB wire message body limit is additional protection, not a total RSS bound. Parsing and cleanup have separate practical cancellation limitations.
-- The default is all-or-nothing. With explicit `--truncate`, only the first max-rows rows are retained, and a result exceeding that count includes `"truncated": true`. Remaining rows are drained under the same deadline and wire-message limits. A later database error, deadline, or output-byte overflow still fails with no stdout. Truncation does not reduce database processing. No automatic SQL rewriting or retry. Queries may still scan or sort large tables.
-- stderr contains one JSON error object on normal error paths. Errors may provide a 1-based character position in the submitted SQL, an identifier from that SQL, an AST node type and SQLSTATE. Server-provided message/detail/hint text is never exposed. Connection errors distinguish DNS, TCP, TLS verification/configuration, authentication and connection timeouts where the driver provides sufficient evidence. Exit codes 1 (database/network/I/O), 2 (usage/config/syntax), 3 (policy or unconfirmed conditions), 4 (resource/time limit), 130 (interrupt).
+- The default is all-or-nothing. With explicit `--truncate`, only the first max-rows rows are retained, and a result exceeding that count includes `"truncated": true`. Once a complete extra row is observed, the client stops reading, attempts TLS cancellation, and closes the connection without awaiting the remaining result. Errors before that point, request deadlines, and output-byte or wire limits still fail with no stdout. A truncated result guarantees only the returned rows, not successful execution of the entire SQL. PostgreSQL may still perform substantial work before rows are returned. No automatic SQL rewriting or retry. Queries may still scan or sort large tables.
+- stderr contains one JSON error object on normal error paths. Errors may provide a 1-based character position in the submitted SQL, a qualified identifier from that SQL, an AST node type and SQLSTATE. Unqualified table references (except in-scope CTEs) return SCHEMA_REQUIRED with the table name. Server-provided message/detail/hint text is never exposed. Connection errors distinguish DNS, TCP, TLS verification/configuration, authentication and connection timeouts where the driver provides sufficient evidence. Exit codes 1 (database/network/I/O), 2 (usage/config/syntax), 3 (policy or unconfirmed conditions), 4 (resource/time limit), 130 (interrupt).
 
 ## Security
 

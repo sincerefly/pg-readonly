@@ -77,6 +77,9 @@ jobs:
           mkdir -p package/licenses
           CGO_ENABLED=1 go build -trimpath -ldflags="-X github.com/sincerefly/pg-readonly/internal/cli.Version=$VERSION -X github.com/sincerefly/pg-readonly/internal/cli.Commit=$GITHUB_SHA" -o package/pg-readonly ./cmd/pg-readonly
           package/pg-readonly --version
+          if [[ "${{ matrix.os }}" == linux ]]; then
+            bash tests/glibc.sh package/pg-readonly
+          fi
           cp LICENSE README.md SECURITY.md package/
           go mod download all
           python3 tests/licenses.py package/licenses

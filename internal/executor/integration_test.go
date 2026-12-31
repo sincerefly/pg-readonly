@@ -269,11 +269,11 @@ func TestIntegrationCleanup(t *testing.T) {
 		var dials atomic.Int32
 		dial := cfg.DialFunc
 		cfg.DialFunc = func(ctx context.Context, network, address string) (net.Conn, error) {
-			dials.Add(1)
 			c, e := dial(ctx, network, address)
 			if e != nil {
 				return nil, e
 			}
+			dials.Add(1)
 			return closeErrorConn{c}, nil
 		}
 		c, e := pgconn.ConnectConfig(ctx, cfg)
@@ -291,4 +291,54 @@ func TestIntegrationCleanup(t *testing.T) {
 			t.Fatalf("idle connection opened %d sockets", dials.Load())
 		}
 	}
+}
+
+func TestIntegrationTruncate(t *testing.T) {
+	dsn := os.Getenv("PG_READONLY_TEST_DSN")
+	if dsn == "" {
+		t.Skip("requires temporary TLS PostgreSQL")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	cfg, e := config.Parse(dsn)
+	if e != nil {
+		t.Fatal(e)
+	}
+	admin, e := pgconn.ConnectConfig(ctx, cfg)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer admin.Close(ctx)
+	// Enough data to flush early rows before a deliberately slow tail.
+	if e = command(ctx, admin, "CREATE OR REPLACE VIEW public.pgro_stream AS SELECT i, repeat('x',4096) AS payload FROM generate_series(1,300) i WHERE CASE WHEN i > 256 THEN pg_sleep(5) IS NOT NULL ELSE true END", nil); e != nil {
+		t.Fatal(e)
+	}
+	queryCtx, stop := context.WithTimeout(ctx, 4*time.Second)
+	defer stop()
+	conn, e := pgconn.ConnectConfig(queryCtx, cfg)
+	if e != nil {
+		t.Fatal(e)
+	}
+	var trace bytes.Buffer
+	conn.Frontend().Trace(&trace, pgproto3.TracerOptions{SuppressTimestamps: true, RegressMode: true})
+	out, e := executeOptions(queryCtx, conn, "SELECT i, payload FROM public.pgro_stream /* truncate_marker */", Options{MaxRows: 1, Truncate: true})
+	if e != nil || !json.Valid(out) || !strings.Contains(string(out), `"truncated":true`) || !conn.IsClosed() {
+		t.Fatalf("early truncation failed: %v", e)
+	}
+	log := trace.String()
+	marker := strings.Index(log, "truncate_marker")
+	if marker < 0 || strings.Count(log[marker:], "\tDataRow\t") != 2 {
+		t.Fatal("must read exactly two DataRow messages for max-rows=1")
+	}
+	for i := 0; i < 40; i++ {
+		r, err := one(ctx, admin, "SELECT count(*) FROM pg_catalog.pg_stat_activity WHERE pid<>pg_backend_pid() AND state='active' AND query LIKE '%truncate_marker%'", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(r) == 1 && r[0] == "0" {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatal("truncated server query is still active")
 }

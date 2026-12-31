@@ -61,4 +61,6 @@ jobs:
       - run: test "$(go env GOARCH)" = "${{ matrix.arch }}"
       - run: CGO_ENABLED=1 go build -trimpath -o pg-readonly ./cmd/pg-readonly
       - run: ./pg-readonly --version
+      - if: runner.os == 'Linux'
+        run: bash tests/glibc.sh pg-readonly
       - run: go test ./...

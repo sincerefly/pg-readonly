@@ -34,14 +34,14 @@ func Run(parent context.Context, args []string, stdin io.Reader, stdout, stderr 
 		return 0
 	}
 	if len(args) == 1 && args[0] == "capabilities" {
-		caps := map[string]any{"policy": "2", "functions": policy.FunctionNames(), "operators": policy.OperatorNames(), "blocked_catalogs": policy.SensitiveCatalogNames(), "syntax": []string{"SELECT", "JOIN", "CTE", "GROUP BY", "ORDER BY", "LIMIT", "OFFSET", "WINDOW", "ARRAY", "VALUES", "row comparison", "LIKE ESCAPE"}, "limits": map[string]int{"sql_bytes": policy.MaxInput, "rows": result.MaxRows, "columns": result.MaxColumns, "json_bytes": result.MaxBytes, "timeout_seconds": int(maxTimeout.Seconds()), "connect_seconds": 5, "lock_seconds": 2, "wire_message_bytes": 16 * 1024 * 1024}, "truncate": true}
+		caps := map[string]any{"policy": "3", "functions": policy.FunctionNames(), "operators": policy.OperatorNames(), "blocked_catalogs": policy.SensitiveCatalogNames(), "syntax": []string{"SELECT", "JOIN", "CTE", "GROUP BY", "ORDER BY", "LIMIT", "OFFSET", "WINDOW", "ARRAY", "VALUES", "row comparison", "LIKE ESCAPE"}, "limits": map[string]int{"sql_bytes": policy.MaxInput, "rows": result.MaxRows, "columns": result.MaxColumns, "json_bytes": result.MaxBytes, "timeout_seconds": int(maxTimeout.Seconds()), "connect_seconds": 5, "lock_seconds": 2, "wire_message_bytes": 16 * 1024 * 1024}, "truncate": true, "truncate_mode": "early_cancel"}
 		if err := json.NewEncoder(stdout).Encode(caps); err != nil {
 			return fail(failure.New(1, "OUTPUT_IO_FAILED", "Could not write output."))
 		}
 		return 0
 	}
 	if len(args) == 1 && args[0] == "--version" {
-		if err := json.NewEncoder(stdout).Encode(map[string]string{"version": Version, "commit": Commit, "policy": "2"}); err != nil {
+		if err := json.NewEncoder(stdout).Encode(map[string]string{"version": Version, "commit": Commit, "policy": "3"}); err != nil {
 			return fail(failure.New(1, "OUTPUT_IO_FAILED", "Could not write output."))
 		}
 		return 0
