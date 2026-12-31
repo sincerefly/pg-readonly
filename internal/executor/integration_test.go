@@ -1,9 +1,11 @@
 package executor
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgproto3"
 	"github.com/sincerefly/pg-readonly/internal/config"
 	"github.com/sincerefly/pg-readonly/internal/failure"
 	"net/url"
@@ -84,7 +86,7 @@ func TestIntegration(t *testing.T) {
 	if e = command(ctx, conn, "CREATE OR REPLACE VIEW public.pgro_huge AS SELECT repeat('x', 20000000) AS x", nil); e != nil {
 		t.Fatal(e)
 	}
-	if out, e = Run(ctx, dsn, "SELECT x FROM public.pgro_huge", 100); e == nil || out != nil {
+	if out, e = Run(ctx, dsn, "SELECT x FROM public.pgro_huge", 100); e == nil || out != nil || failure.From(ctx, e, "QUERY_FAILED").Code != "PROTOCOL_MESSAGE_TOO_LARGE" {
 		t.Fatal("expected wire limit")
 	}
 	if e = command(ctx, conn, "BEGIN", nil); e != nil {
@@ -102,6 +104,31 @@ func TestIntegration(t *testing.T) {
 	if e = command(ctx, conn, "ROLLBACK", nil); e != nil {
 		t.Fatal(e)
 	}
+	// Confirm a canceled server-side operation disappears from pg_stat_activity.
+	if e = command(ctx, conn, "CREATE OR REPLACE VIEW public.pgro_slow AS SELECT 1 AS x FROM pg_catalog.pg_sleep(5)", nil); e != nil {
+		t.Fatal(e)
+	}
+	slow, stopSlow := context.WithTimeout(ctx, 300*time.Millisecond)
+	out, e = Run(slow, dsn, "SELECT x FROM public.pgro_slow /* cancel_marker */", 100)
+	stopSlow()
+	if e == nil || out != nil {
+		t.Fatal("expected canceled slow query")
+	}
+	active := true
+	for i := 0; i < 20; i++ {
+		r, err := one(ctx, conn, "SELECT count(*) FROM pg_catalog.pg_stat_activity WHERE pid<>pg_backend_pid() AND state='active' AND query LIKE '%cancel_marker%'", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(r) == 1 && r[0] == "0" {
+			active = false
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if active {
+		t.Fatal("canceled query is still active")
+	}
 	// Verify mismatched hostname and untrusted CA fail before SQL.
 	u, e := url.Parse(dsn)
 	if e != nil {
@@ -118,5 +145,57 @@ func TestIntegration(t *testing.T) {
 	u.RawQuery = q.Encode()
 	if out, e = Run(ctx, u.String(), "SELECT 1", 100); e == nil || out != nil {
 		t.Fatal("expected CA failure")
+	}
+}
+
+func TestIntegrationProtocol(t *testing.T) {
+	dsn := os.Getenv("PG_READONLY_TEST_DSN")
+	if dsn == "" {
+		t.Skip("requires temporary TLS PostgreSQL")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	const query = "SELECT 8675309 /* wire_marker */"
+	for _, bad := range []bool{false, true} {
+		cfg, e := config.Parse(dsn)
+		if e != nil {
+			t.Fatal(e)
+		}
+		if bad {
+			cfg.RuntimeParams["search_path"] = "public"
+		}
+		c, e := pgconn.ConnectConfig(ctx, cfg)
+		if e != nil {
+			t.Fatal("fixture connect failed")
+		}
+		var trace bytes.Buffer
+		c.Frontend().Trace(&trace, pgproto3.TracerOptions{SuppressTimestamps: true, RegressMode: true})
+		out, e := execute(ctx, c, query, 10)
+		if bad {
+			if e == nil || out != nil || strings.Contains(trace.String(), "wire_marker") {
+				t.Fatal("query sent without verified settings")
+			}
+			continue
+		}
+		if e != nil || !strings.Contains(string(out), "8675309") {
+			t.Fatalf("wire query: %v", e)
+		}
+		log := trace.String()
+		found := false
+		for _, line := range strings.Split(log, "\n") {
+			if strings.Contains(line, "wire_marker") {
+				if !strings.Contains(line, "Parse") || !strings.Contains(line, query) {
+					t.Fatal("unexpected user SQL protocol")
+				}
+				found = true
+			}
+			// The synthetic test never needs a simple Query message.
+			if strings.Contains(line, "\tQuery\t") {
+				t.Fatal("unexpected simple query")
+			}
+		}
+		if !found {
+			t.Fatal("did not observe exact Parse SQL")
+		}
 	}
 }

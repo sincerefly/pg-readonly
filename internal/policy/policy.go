@@ -84,7 +84,7 @@ func (w *walker) walk(m protoreflect.Message, s scope, depth int) error {
 			return deny("UNSUPPORTED_SYNTAX")
 		}
 		if x.WithClause != nil {
-			if x.WithClause.Recursive || len(x.WithClause.Ctes) > 64 {
+			if len(x.WithClause.ProtoReflect().GetUnknown()) != 0 || x.WithClause.Recursive || len(x.WithClause.Ctes) > 64 {
 				return deny("UNSUPPORTED_SYNTAX")
 			}
 			next := scope{}
@@ -117,6 +117,9 @@ func (w *walker) walk(m protoreflect.Message, s scope, depth int) error {
 			return deny("UNSUPPORTED_SYNTAX")
 		}
 	case *pg.A_Expr:
+		if x.Kind < pg.A_Expr_Kind_AEXPR_OP || x.Kind > pg.A_Expr_Kind_AEXPR_NOT_BETWEEN_SYM {
+			return deny("UNSUPPORTED_SYNTAX")
+		}
 		if !operator(x.Name) && !member(x.Kind.String(), "AEXPR_BETWEEN AEXPR_NOT_BETWEEN AEXPR_BETWEEN_SYM AEXPR_NOT_BETWEEN_SYM") {
 			return deny("UNSUPPORTED_SYNTAX")
 		}

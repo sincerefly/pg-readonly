@@ -35,6 +35,12 @@ func Run(ctx context.Context, dsn, sql string, maxRows int) ([]byte, error) {
 		return nil, f
 	}
 	cancel()
+	return execute(ctx, conn, sql, maxRows)
+}
+
+// execute is called only after policy validation and connection configuration.
+func execute(ctx context.Context, conn *pgconn.PgConn, sql string, maxRows int) ([]byte, error) {
+	var err error
 	finished := false
 	defer func() {
 		if !finished {
@@ -128,12 +134,12 @@ func initialize(ctx context.Context, c *pgconn.PgConn) error {
 		return unconfirmed()
 	}
 	// Verify fixed settings and read existing timeout values in milliseconds.
-	row, err := one(ctx, c, `SELECT current_setting('transaction_read_only'), current_setting('client_encoding'), current_setting('standard_conforming_strings'), current_setting('search_path'), current_setting('TimeZone'), current_setting('DateStyle'), current_setting('IntervalStyle'), current_setting('bytea_output'), current_setting('extra_float_digits'), (SELECT setting FROM pg_catalog.pg_settings WHERE name='statement_timeout'), (SELECT setting FROM pg_catalog.pg_settings WHERE name='lock_timeout'), (SELECT setting FROM pg_catalog.pg_settings WHERE name='idle_in_transaction_session_timeout'), current_setting('server_version_num')`, nil)
+	row, err := one(ctx, c, `SELECT pg_catalog.current_setting('transaction_read_only'), pg_catalog.current_setting('client_encoding'), pg_catalog.current_setting('standard_conforming_strings'), pg_catalog.current_setting('search_path'), pg_catalog.current_setting('TimeZone'), pg_catalog.current_setting('DateStyle'), pg_catalog.current_setting('IntervalStyle'), pg_catalog.current_setting('bytea_output'), pg_catalog.current_setting('extra_float_digits'), (SELECT setting FROM pg_catalog.pg_settings WHERE name='statement_timeout'), (SELECT setting FROM pg_catalog.pg_settings WHERE name='lock_timeout'), (SELECT setting FROM pg_catalog.pg_settings WHERE name='idle_in_transaction_session_timeout'), pg_catalog.current_setting('server_version_num'), pg_catalog.current_setting('server_encoding')`, nil)
 	if err != nil {
 		return err
 	}
 	want := []string{"on", "UTF8", "on", "pg_catalog", "UTC", "ISO, YMD", "iso_8601", "hex", "3"}
-	if len(row) != 13 {
+	if len(row) != 14 || row[13] != "UTF8" {
 		return unconfirmed()
 	}
 	for i, v := range want {

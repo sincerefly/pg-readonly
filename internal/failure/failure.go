@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgproto3"
 )
 
 type Error struct {
@@ -25,6 +26,12 @@ func From(ctx context.Context, err error, code string) *Error {
 	}
 	var f *Error
 	if errors.As(err, &f) {
+		return f
+	}
+	var wire *pgproto3.ExceededMaxBodyLenErr
+	if errors.As(err, &wire) {
+		f := New(4, "PROTOCOL_MESSAGE_TOO_LARGE", "Database message exceeds the wire limit.")
+		f.Limit = wire.MaxExpectedBodyLen
 		return f
 	}
 	var pg *pgconn.PgError

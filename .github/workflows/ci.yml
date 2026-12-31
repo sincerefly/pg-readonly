@@ -17,8 +17,12 @@ jobs:
       - run: test -z "$(gofmt -l cmd internal)"
       - run: go mod verify
       - run: go vet ./...
+      - name: Trace implicit configuration access
+        run: |
+          command -v strace || (sudo apt-get update && sudo apt-get install -y strace)
+          bash tests/config-isolation.sh
       - run: go test -race ./...
-      - run: go test ./internal/policy -run '^$' -fuzz FuzzValidate -fuzztime 10s
+      - run: go test ./internal/policy -run '^$' -fuzz FuzzValidate -fuzztime 10s -parallel 2
       - run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
   integration:
     strategy:
