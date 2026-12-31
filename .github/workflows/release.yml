@@ -23,7 +23,7 @@ jobs:
         shell: bash
         run: |
           if [[ ${#GITHUB_SHA} -eq 64 ]]; then echo "GIT_DEFAULT_HASH=sha256" >> "$GITHUB_ENV"; fi
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
       - id: check
@@ -37,7 +37,13 @@ jobs:
           git merge-base --is-ancestor HEAD origin/main
           if [[ "$EVENT" == workflow_dispatch ]]; then
             [[ "$GITHUB_REF" == refs/heads/main ]]
-            ! git ls-remote --exit-code --tags origin "refs/tags/$VERSION"
+            if git ls-remote --exit-code --tags origin "refs/tags/$VERSION"; then
+              echo "Tag already exists" >&2
+              exit 1
+            else
+              status=$?
+              [[ "$status" == 2 ]] || exit "$status"
+            fi
           fi
           if gh release view "$VERSION" >/dev/null 2>&1; then exit 1; fi
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
@@ -46,6 +52,10 @@ jobs:
     uses: ./.github/workflows/ci.yml
   build:
     needs: [validate, test]
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     strategy:
       matrix:
         include:
@@ -63,8 +73,8 @@ jobs:
         shell: bash
         run: |
           if [[ ${#GITHUB_SHA} -eq 64 ]]; then echo "GIT_DEFAULT_HASH=sha256" >> "$GITHUB_ENV"; fi
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: go.mod
       - run: |
@@ -76,7 +86,10 @@ jobs:
           go mod download all
           python3 tests/licenses.py package/licenses
           tar -C package -czf pg-readonly-${{ matrix.os }}-${{ matrix.arch }}.tar.gz .
-      - uses: actions/upload-artifact@v4
+      - uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        with:
+          subject-path: '*.tar.gz'
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: pg-readonly-${{ matrix.os }}-${{ matrix.arch }}
           path: '*.tar.gz'
@@ -91,10 +104,10 @@ jobs:
         shell: bash
         run: |
           if [[ ${#GITHUB_SHA} -eq 64 ]]; then echo "GIT_DEFAULT_HASH=sha256" >> "$GITHUB_ENV"; fi
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: dist
           merge-multiple: true
