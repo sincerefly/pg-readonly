@@ -1,0 +1,112 @@
+name: Release
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Unused stable version (vMAJOR.MINOR.PATCH)'
+        required: true
+        type: string
+concurrency:
+  group: pg-readonly-release
+  cancel-in-progress: false
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+    steps:
+      - name: Select Git object format
+        shell: bash
+        run: |
+          if [[ ${#GITHUB_SHA} -eq 64 ]]; then echo "GIT_DEFAULT_HASH=sha256" >> "$GITHUB_ENV"; fi
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: check
+        env:
+          VERSION: ${{ inputs.version || github.ref_name }}
+          EVENT: ${{ github.event_name }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          [[ "$VERSION" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          git fetch origin main
+          git merge-base --is-ancestor HEAD origin/main
+          if [[ "$EVENT" == workflow_dispatch ]]; then
+            [[ "$GITHUB_REF" == refs/heads/main ]]
+            ! git ls-remote --exit-code --tags origin "refs/tags/$VERSION"
+          fi
+          if gh release view "$VERSION" >/dev/null 2>&1; then exit 1; fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+  test:
+    needs: validate
+    uses: ./.github/workflows/ci.yml
+  build:
+    needs: [validate, test]
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            os: linux
+            arch: amd64
+          - runner: macos-14
+            os: darwin
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    env:
+      VERSION: ${{ needs.validate.outputs.version }}
+    steps:
+      - name: Select Git object format
+        shell: bash
+        run: |
+          if [[ ${#GITHUB_SHA} -eq 64 ]]; then echo "GIT_DEFAULT_HASH=sha256" >> "$GITHUB_ENV"; fi
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: |
+          test "$(go env GOARCH)" = "${{ matrix.arch }}"
+          mkdir -p package/licenses
+          CGO_ENABLED=1 go build -trimpath -ldflags="-X github.com/sincerefly/pg-readonly/internal/cli.Version=$VERSION -X github.com/sincerefly/pg-readonly/internal/cli.Commit=$GITHUB_SHA" -o package/pg-readonly ./cmd/pg-readonly
+          package/pg-readonly --version
+          cp LICENSE README.md SECURITY.md package/
+          go mod download all
+          python3 tests/licenses.py package/licenses
+          tar -C package -czf pg-readonly-${{ matrix.os }}-${{ matrix.arch }}.tar.gz .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pg-readonly-${{ matrix.os }}-${{ matrix.arch }}
+          path: '*.tar.gz'
+          if-no-files-found: error
+  publish:
+    needs: [validate, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Select Git object format
+        shell: bash
+        run: |
+          if [[ ${#GITHUB_SHA} -eq 64 ]]; then echo "GIT_DEFAULT_HASH=sha256" >> "$GITHUB_ENV"; fi
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          cd dist
+          sha256sum *.tar.gz > SHA256SUMS
+          if gh release view "$VERSION" >/dev/null 2>&1; then exit 1; fi
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            git tag "$VERSION" "$GITHUB_SHA"
+            git push origin "refs/tags/$VERSION"
+          fi
+          gh release create "$VERSION" *.tar.gz SHA256SUMS --verify-tag --generate-notes
