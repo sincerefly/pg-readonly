@@ -1,63 +1,40 @@
 name: CI
-on: [push, pull_request, workflow_call]
+on:
+  push:
+    branches: ['**']
+  pull_request:
 permissions:
   contents: read
 jobs:
-  test:
+  detect:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
       - name: Select Git object format
         shell: bash
         run: |
           if [[ ${#GITHUB_SHA} -eq 64 ]]; then echo "GIT_DEFAULT_HASH=sha256" >> "$GITHUB_ENV"; fi
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
-          go-version-file: go.mod
-      - run: test -z "$(gofmt -l cmd internal)"
-      - run: go mod verify
-      - run: go vet ./...
-      - name: Trace implicit configuration access
-        run: |
-          command -v strace || (sudo apt-get update && sudo apt-get install -y strace)
-          bash tests/config-isolation.sh
-      - run: go test -race ./...
-      - run: go test ./internal/policy -run '^$' -fuzz FuzzValidate -fuzztime 10s -parallel 2
-      - run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
-  integration:
-    strategy:
-      matrix:
-        pg: [17, 18]
-    runs-on: ubuntu-24.04
-    steps:
-      - name: Select Git object format
-        shell: bash
-        run: |
-          if [[ ${#GITHUB_SHA} -eq 64 ]]; then echo "GIT_DEFAULT_HASH=sha256" >> "$GITHUB_ENV"; fi
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
-        with:
-          go-version-file: go.mod
-      - run: bash tests/integration.sh ${{ matrix.pg }}
-  native:
-    strategy:
-      matrix:
-        include:
-          - runner: ubuntu-24.04
-            arch: amd64
-          - runner: macos-15
-            arch: arm64
-    runs-on: ${{ matrix.runner }}
-    steps:
-      - name: Select Git object format
-        shell: bash
-        run: |
-          if [[ ${#GITHUB_SHA} -eq 64 ]]; then echo "GIT_DEFAULT_HASH=sha256" >> "$GITHUB_ENV"; fi
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
-        with:
-          go-version-file: go.mod
-      - run: test "$(go env GOARCH)" = "${{ matrix.arch }}"
-      - run: CGO_ENABLED=1 go build -trimpath -o pg-readonly ./cmd/pg-readonly
-      - run: ./pg-readonly --version
-      - run: go test ./...
+          fetch-depth: 0
+          persist-credentials: false
+      - id: version
+        env:
+          PREVIOUS_SHA: ${{ github.event.before }}
+        run: bash .github/scripts/release.sh detect
+  checks:
+    needs: detect
+    if: ${{ !cancelled() && (needs.detect.result == 'skipped' || (needs.detect.result == 'success' && needs.detect.outputs.version == '')) }}
+    uses: ./.github/workflows/checks.yml
+  release:
+    needs: detect
+    if: needs.detect.result == 'success' && needs.detect.outputs.version != ''
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    uses: ./.github/workflows/release.yml
+    with:
+      version: ${{ needs.detect.outputs.version }}

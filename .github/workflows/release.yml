@@ -2,10 +2,15 @@ name: Release
 on:
   push:
     tags: ['v*']
+  workflow_call:
+    inputs:
+      version:
+        required: true
+        type: string
   workflow_dispatch:
     inputs:
       version:
-        description: 'Unused stable version (vMAJOR.MINOR.PATCH)'
+        description: 'Stable version matching VERSION (vMAJOR.MINOR.PATCH)'
         required: true
         type: string
 concurrency:
@@ -29,27 +34,17 @@ jobs:
       - id: check
         env:
           VERSION: ${{ inputs.version || github.ref_name }}
-          EVENT: ${{ github.event_name }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          [[ "$VERSION" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
-          git fetch origin main
-          git merge-base --is-ancestor HEAD origin/main
-          if [[ "$EVENT" == workflow_dispatch ]]; then
-            [[ "$GITHUB_REF" == refs/heads/main ]]
-            if git ls-remote --exit-code --tags origin "refs/tags/$VERSION"; then
-              echo "Tag already exists" >&2
-              exit 1
-            else
-              status=$?
-              [[ "$status" == 2 ]] || exit "$status"
-            fi
+          bash .github/scripts/release.sh prepare
+          if gh release view "$VERSION" >/dev/null 2>&1; then
+            echo "Release already exists" >&2
+            exit 1
           fi
-          if gh release view "$VERSION" >/dev/null 2>&1; then exit 1; fi
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
   test:
     needs: validate
-    uses: ./.github/workflows/ci.yml
+    uses: ./.github/workflows/checks.yml
   build:
     needs: [validate, test]
     permissions:
@@ -118,8 +113,7 @@ jobs:
           cd dist
           sha256sum *.tar.gz > SHA256SUMS
           if gh release view "$VERSION" >/dev/null 2>&1; then exit 1; fi
-          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
-            git tag "$VERSION" "$GITHUB_SHA"
-            git push origin "refs/tags/$VERSION"
-          fi
+          cd ..
+          bash .github/scripts/release.sh tag
+          cd dist
           gh release create "$VERSION" *.tar.gz SHA256SUMS --verify-tag --generate-notes

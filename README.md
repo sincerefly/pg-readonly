@@ -59,4 +59,8 @@ bash tests/integration.sh 18
 
 Integration tests require Docker, OpenSSL and Go. They create a disposable TLS-enabled PostgreSQL container and never use a production DSN.
 
-Release workflow runs on explicit version tags or manual dispatch on main. It tests before publication, builds native CGO archives, includes licenses, publishes SHA256SUMS and generates GitHub build provenance attestations for the archives. Existing releases are not overwritten. Ordinary pushes only run CI.
+### Release
+
+To publish a new stable version, update the root `VERSION` file (one newline-terminated `vMAJOR.MINOR.PATCH` value), commit the change and push or merge it into `main`. CI detects a version increase and calls the Release workflow; it runs the full reusable checks exactly once before building and publishing native CGO archives, licenses, SHA256SUMS and GitHub build provenance attestations. Ordinary branch pushes and pull requests run checks only.
+
+Explicit matching version tags and manual dispatch on main are also supported. The requested version must match `VERSION` and the commit must be in main history. Existing releases and tags pointing to different commits are never overwritten. If publication failed after creating the tag, rerun the release for the same commit and version.
